@@ -1,188 +1,175 @@
-# -*- coding: utf-8 -*-
-
-from __future__ import annotations
-import asyncio
-import logging
-from datetime import datetime, timezone
-from pathlib import Path
-
-import os
+# bot.py
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
+from discord import app_commands
+from datetime import datetime, timezone, date, time
+import pytz
+import json
+from pathlib import Path
+import requests
+from icalendar import Calendar
+from dateutil.rrule import rrulestr
 from dotenv import load_dotenv
-
-from .config import load_config
-from .logging_conf import setup_logging
-from .calendar_sync import fetch_ics, parse_events
-from .storage import JsonStore, State
+import os
 
 load_dotenv()
+
+TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID"))
+ANNOUNCE_CHANNEL_ID = int(os.getenv("ANNOUNCE_CHANNEL_ID"))
+URL_ICS = os.getenv("ICS_URL")
+STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
+TIMEZONE = os.getenv("TIMEZONE", "Europe/Paris")
 
-INTENTS = discord.Intents.default()
-INTENTS.message_content = True  # pour les commandes si nécessaire
-BOT_PREFIX = "!"
+intents = discord.Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
 
+# --- Storage ---
+def load_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    return {"mapping": {}}
 
-class ICSBot(commands.Bot):
-    def __init__(self):
-        super().__init__(command_prefix=BOT_PREFIX, intents=INTENTS, help_command=None)
-        self.config = load_config()
-        self.store = JsonStore(Path(self.config.data_dir) / "state.json")
-        self.state = self.store.load()
-        setup_logging()
-        self.log = logging.getLogger("ICSBot")
-        self.tree.on_error = self.on_app_command_error
+def save_state(state):
+    STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    async def setup_hook(self) -> None:
-        guild_obj = discord.Object(id=GUILD_ID)
-        self.tree.copy_global_to(guild=guild_obj)
-        await self.tree.sync(guild=guild_obj)
-        print("Commands synced!")
-        self.sync_calendar.start()
+# --- ICS functions ---
+def fetch_ics(url):
+    resp = requests.get(url)
+    resp.raise_for_status()
+    return Calendar.from_ical(resp.text)
 
-    async def on_ready(self):
-        self.log.info("Connecté en tant que %s (%s)", self.user, self.user.id)
-        print(f"BOT READY: {self.user} ({self.user.id})")
+def ensure_datetime(dt, tz):
+    """Convertit date -> datetime et applique le timezone si nécessaire."""
+    if isinstance(dt, datetime):
+        return tz.localize(dt) if dt.tzinfo is None else dt
+    elif isinstance(dt, date):
+        dt_dt = datetime.combine(dt, time.min)
+        return tz.localize(dt_dt)
+    else:
+        raise TypeError(f"Type inattendu pour dt: {type(dt)}")
 
-    async def on_app_command_error(self, interaction: discord.Interaction, error: Exception):
-        self.log.exception("Slash command error: %s", error)
-        if not interaction.response.is_done():
-            await interaction.response.send_message("Une erreur est survenue.", ephemeral=True)
+def parse_events(cal, tz_str=TIMEZONE):
+    tz = pytz.timezone(tz_str)
+    events = []
+    for component in cal.walk():
+        if component.name != "VEVENT":
+            continue
+        dtstart = component.get("dtstart").dt
+        dtend = component.get("dtend").dt
+        summary = str(component.get("summary") or "")
+        description = str(component.get("description") or "")
+        location = str(component.get("location") or "")
 
-    # ---------- Slash Commands ----------
-    @discord.app_commands.command(
-        name="sync",
-        description="Synchroniser le calendrier ICS → événements Discord"
-    )
-    async def sync_cmd(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        created, updated = await self._sync_once()
-        await interaction.followup.send(
-            f"Sync terminée. Créés: {created}, Mis à jour: {updated}",
-            ephemeral=True
+        # gérer les récurrences
+        if component.get("rrule"):
+            rrule = component.get("rrule").to_ical().decode()
+            rrule_obj = rrulestr(rrule, dtstart=dtstart)
+            for occ in rrule_obj:
+                events.append({
+                    "summary": summary,
+                    "description": description,
+                    "location": location,
+                    "start": ensure_datetime(occ, tz),
+                    "end": ensure_datetime(dtend, tz),
+                    "uid": str(component.get("uid"))
+                })
+        else:
+            events.append({
+                "summary": summary,
+                "description": description,
+                "location": location,
+                "start": ensure_datetime(dtstart, tz),
+                "end": ensure_datetime(dtend, tz),
+                "uid": str(component.get("uid"))
+            })
+    return events
+
+# --- Bot sync ---
+state = load_state()
+
+async def create_or_update_events():
+    guild = bot.get_guild(GUILD_ID)
+    if not guild:
+        print("Guild introuvable")
+        return
+
+    cal = fetch_ics(URL_ICS)
+    events = parse_events(cal)
+    now = datetime.now(timezone.utc)
+    existing_events = await guild.fetch_scheduled_events()
+    created = updated = 0
+
+    for rec in events:
+        if rec["end"] < now:
+            continue
+
+        # cherche un event existant avec le même nom et start_time
+        matching_ev = next(
+            (ev for ev in existing_events if ev.name == rec["summary"][:100] and ev.start_time == rec["start"]),
+            None
         )
 
-    @discord.app_commands.command(
-        name="status",
-        description="Afficher l’état de la dernière synchro"
-    )
-    async def status_cmd(self, interaction: discord.Interaction):
-        total = len(self.state.mapping)
-        await interaction.response.send_message(
-            f"Événements suivis: {total}", ephemeral=True
-        )
+        fp = f"{rec['summary']}_{rec['start']}_{rec['end']}_{rec['location']}_{rec['description']}"
 
-    # ---------- Commandes préfixe (optionnel) ----------
-    @commands.command(name="sync")
-    async def sync_cmd_prefix(self, ctx: commands.Context):
-        created, updated = await self._sync_once()
-        await ctx.reply(f"Sync terminée. Créés: {created}, Mis à jour: {updated}")
-
-    # ---------- Tâche de synchro périodique ----------
-    @tasks.loop(minutes=1)
-    async def sync_calendar(self):
-        await self.wait_until_ready()
-        interval = max(1, self.config.sync_interval_minutes)
-        created, updated = await self._sync_once()
-        self.log.info(
-            "Sync périodique: créés=%s mis_a_jour=%s (prochain run dans %d min)",
-            created,
-            updated,
-            interval
-        )
-
-    async def _sync_once(self) -> tuple[int, int]:
-        """Lit l’ICS, crée/maj les événements programmés Discord."""
-        try:
-            cal = fetch_ics(self.config.ics_url)
-            events = parse_events(cal, self.config.timezone)
-        except Exception as e:
-            self.log.exception("Échec fetch/parse ICS: %s", e)
-            return (0, 0)
-
-        guild = self.get_guild(self.config.guild_id)
-        if guild is None:
-            self.log.error("Guild introuvable: %s", self.config.guild_id)
-            return (0, 0)
-
-        created = updated = 0
-        now = datetime.now(timezone.utc)
-        existing_events = await guild.fetch_scheduled_events()
-
-        for rec in events:
-            # Ignorer les événements déjà passés
-            if rec.end < now:
-                continue
-
-            matching_ev = next(
-                (ev for ev in existing_events if ev.name == rec.summary[:100] and ev.start_time == rec.start),
-                None
-            )
-
-            fp = rec.fingerprint()
-
-            if matching_ev:
-                stored = self.state.mapping.get(rec.uid)
-                old_fp = stored.get("fingerprint") if stored else None
+        if matching_ev:
+            stored = state["mapping"].get(rec["uid"])
+            old_fp = stored.get("fingerprint") if stored else None
 
             if old_fp != fp:
-                # Mettre à jour l'événement si le contenu a changé
-                await self._update_event(matching_ev, rec)
-                updated += 1
-                self.state.mapping[rec.uid] = {"discord_event_id": matching_ev.id, "fingerprint": fp}
-        else:
-            # Créer un nouvel événement Discord
-            ev = await self._create_event(guild, rec)
-            created += 1
-            self.state.mapping[rec.uid] = {"discord_event_id": ev.id, "fingerprint": fp}
-
-        self.store.save(self.state)
-
-        # Annonce dans le channel si configuré
-        if (created or updated) and self.config.announce_channel_id:
-            ch = guild.get_channel(self.config.announce_channel_id)
-            if ch:
-                await ch.send(
-                    f"Calendrier sync: **{created}** créés, **{updated}** mis à jour."
+                await matching_ev.edit(
+                    name=rec["summary"][:100],
+                    description=rec["description"][:1000] or None,
+                    start_time=rec["start"],
+                    end_time=rec["end"],
+                    entity_type=discord.EntityType.external,
+                    location=rec["location"] or "En ligne",
+                    privacy_level=discord.PrivacyLevel.guild_only
                 )
+                updated += 1
+                state["mapping"][rec["uid"]] = {"discord_event_id": matching_ev.id, "fingerprint": fp}
+        else:
+            ev = await guild.create_scheduled_event(
+                name=rec["summary"][:100],
+                description=rec["description"][:1000] or None,
+                start_time=rec["start"],
+                end_time=rec["end"],
+                entity_type=discord.EntityType.external,
+                location=rec["location"] or "En ligne",
+                privacy_level=discord.PrivacyLevel.guild_only
+            )
+            created += 1
+            state["mapping"][rec["uid"]] = {"discord_event_id": ev.id, "fingerprint": fp}
 
-        return (created, updated)
+    save_state(state)
+    print(f"Calendrier sync: {created} créés, {updated} mis à jour")
+    if ANNOUNCE_CHANNEL_ID:
+        ch = guild.get_channel(ANNOUNCE_CHANNEL_ID)
+        if ch:
+            await ch.send(f"Calendrier sync: **{created}** créés, **{updated}** mis à jour.")
 
-    async def _create_event(self, guild: discord.Guild, rec) -> discord.ScheduledEvent:
-        rec.ensure_future()  # décale start/end si nécessaire
-        existing_events = await guild.fetch_scheduled_events()
+# --- Slash commands ---
+@bot.event
+async def on_ready():
+    print(f"Connecté en tant que {bot.user}")
+    try:
+        synced = await bot.tree.sync()
+        print(f"Slash commands sync: {synced}")
+    except Exception as e:
+        print("Erreur sync slash commands:", e)
 
-        for ev in existing_events:
-            if ev.name == rec.summary[:100] and ev.start_time == rec.start:
-                return ev
-        print(f"Créer l’événement: {rec.summary}, {rec.start} → {rec.end}")
+@app_commands.command(name="sync", description="Synchroniser le calendrier ICS → Discord")
+async def sync_cmd(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    await create_or_update_events()
+    await interaction.followup.send("Sync terminée.", ephemeral=True)
 
-        return await guild.create_scheduled_event(
-            name=rec.summary[:100],
-            description=(rec.description or "")[:1000] or None,
-            start_time=rec.start,
-            end_time=rec.end,
-            entity_type=discord.EntityType.external,
-            location=rec.location or "En ligne",
-            privacy_level=discord.PrivacyLevel.guild_only,
-        )
+@app_commands.command(name="status", description="Afficher l’état de la dernière synchro")
+async def status_cmd(interaction: discord.Interaction):
+    total = len(state["mapping"])
+    await interaction.response.send_message(f"Événements suivis: {total}", ephemeral=True)
 
+bot.tree.add_command(sync_cmd)
+bot.tree.add_command(status_cmd)
 
-    async def _update_event(self, ev: discord.ScheduledEvent, rec) -> None:
-        print(f"Update événement: {rec.summary}, {rec.start} → {rec.end}")
-        await ev.edit(
-            name=rec.summary[:100],
-            description=(rec.description or "")[:1000] or None,
-            start_time=rec.start,
-            end_time=rec.end,
-            location=rec.location or "En ligne",
-            privacy_level=discord.PrivacyLevel.guild_only,
-        )
-
-
-if __name__ == "__main__":
-    setup_logging("INFO")
-    bot = ICSBot()
-    bot.run(bot.config.token)
+bot.run(TOKEN)
